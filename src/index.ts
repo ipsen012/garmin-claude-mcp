@@ -5,6 +5,11 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 
 const BASE = "https://intervals.icu/api/v1";
 
+const STREAM_TYPES = ["time", "distance", "heartrate", "watts", "cadence", "altitude", "velocity_smooth", "latlng"];
+
+type Stream = { type: string; data?: (number | null)[]; data2?: (number | null)[] };
+type Activity = { id: string; start_date_local: string; type: string; distance?: number; stream_types?: string[] };
+
 export class MyMCP extends McpAgent {
   server = new McpServer({ name: "Intervals.icu", version: "1.0.0" });
 
@@ -27,6 +32,25 @@ export class MyMCP extends McpAgent {
     }
   }
 
+  private async streams(id: string, types: string[], points: number) {
+    const raw = (await this.icu(`/activity/${id}/streams.json?types=${types.join(",")}`)) as Stream[];
+    const length = Math.max(0, ...raw.map((s) => s.data?.length ?? 0));
+    const count = Math.min(points, length);
+    const index = Array.from({ length: count }, (_, i) =>
+      count === 1 ? 0 : Math.round((i * (length - 1)) / (count - 1)),
+    );
+    const out: Record<string, unknown[]> = {};
+    for (const s of raw) {
+      if (!s.data?.length) continue;
+      // Intervals.icu keeps latitude in data and longitude in data2.
+      out[s.type] =
+        s.type === "latlng"
+          ? index.map((i) => (s.data![i] == null || s.data2?.[i] == null ? null : [s.data![i], s.data2[i]]))
+          : index.map((i) => s.data![i] ?? null);
+    }
+    return out;
+  }
+
   async init() {
     const athlete = this.env.INTERVALS_ATHLETE_ID;
 
@@ -47,6 +71,53 @@ export class MyMCP extends McpAgent {
         const oldest = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
         const data = await this.icu(`/athlete/${athlete}/wellness?oldest=${oldest}`);
         return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      },
+    );
+
+    this.server.tool(
+      "getActivityStreams",
+      "Measurements through one activity (heart rate, watts, pace, altitude, GPS), evenly thinned to a number of points.",
+      {
+        activityId: z.string().regex(/^i?\d+$/).describe("Activity ID from getRecentActivities, e.g. i230310032"),
+        points: z.number().int().min(10).max(2000).optional().describe("Points to return, default 400"),
+      },
+      { readOnlyHint: true },
+      async ({ activityId, points = 400 }) => {
+        const data = await this.streams(activityId, STREAM_TYPES, points);
+        return { content: [{ type: "text", text: JSON.stringify({ activityId, ...data }) }] };
+      },
+    );
+
+    this.server.tool(
+      "getRecentRoutes",
+      "GPS routes for recent activities, thinned to a number of points per route. At most 30 routes.",
+      {
+        days: z.number().int().min(1).max(90).optional().describe("Days back, default 30"),
+        points: z.number().int().min(10).max(300).optional().describe("Points per route, default 120"),
+      },
+      { readOnlyHint: true },
+      async ({ days = 30, points = 120 }) => {
+        const oldest = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+        const all = (await this.icu(`/athlete/${athlete}/activities?oldest=${oldest}`)) as Activity[];
+        const withGps = all.filter((a) => a.stream_types?.includes("latlng") && (a.distance ?? 0) > 1500);
+        const routes = [];
+        for (let i = 0; i < Math.min(withGps.length, 30); i += 5) {
+          const batch = withGps.slice(i, Math.min(i + 5, 30));
+          routes.push(
+            ...(await Promise.all(
+              batch.map(async (a) => {
+                const base = { id: a.id, start: a.start_date_local, type: a.type };
+                try {
+                  const s = await this.streams(a.id, ["latlng"], points);
+                  return { ...base, latlng: s.latlng ?? [] };
+                } catch {
+                  return { ...base, latlng: [], failed: true };
+                }
+              }),
+            )),
+          );
+        }
+        return { content: [{ type: "text", text: JSON.stringify({ routes, truncated: withGps.length > 30 }) }] };
       },
     );
 
