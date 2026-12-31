@@ -64,6 +64,8 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | --- | --- |
 | `getRecentActivities` | Recent training history |
 | `getWellness` | Sleep, HRV, resting HR, recovery signals |
+| `getActivityStreams` | Heart rate, watts, pace, altitude and GPS through one activity |
+| `getRecentRoutes` | GPS routes for recent activities |
 | `listUpcomingEvents` | What is already on the calendar |
 | `createWorkout` | Writes a structured workout, which syncs to Garmin |
 | `updateWorkout` | Edits an existing planned workout |
